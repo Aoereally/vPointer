@@ -1,13 +1,5 @@
 package com.gtm.vpointer
 
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Surface
-import androidx.compose.material3.TextButton
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -22,17 +14,25 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.gtm.vpointer.lua.LuaLogService
@@ -49,6 +49,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
+import java.io.DataOutputStream
+import java.io.InputStreamReader
 
 class MainActivity : ComponentActivity() {
 
@@ -57,6 +60,10 @@ class MainActivity : ComponentActivity() {
     private var selectedDisplayId by mutableStateOf<Int?>(null)
     private var serviceState by mutableStateOf(ServiceState.IDLE)
     private var serviceMessage by mutableStateOf("")
+
+    // Root 权限状态
+    private var rootGranted by mutableStateOf(RootHelper.isRootGranted)
+    private var rootBusy by mutableStateOf(false)
 
     // 端口转发相关状态
     private var mainPage by mutableStateOf(0)
@@ -295,6 +302,11 @@ class MainActivity : ComponentActivity() {
             registerReceiver(luaEditReceiver, luaEditFilter)
         }
 
+        // 首次启动自动尝试请求 Root 权限并配置悬浮窗/后台白名单
+        if (savedInstanceState == null) {
+            requestRootAndEnhance(silentIfFailed = true)
+        }
+
         setContent {
             MaterialTheme {
                 Column(
@@ -302,6 +314,46 @@ class MainActivity : ComponentActivity() {
                         .fillMaxSize()
                         .systemBarsPadding()
                 ) {
+                    // Root 权限状态栏
+                    Surface(
+                        color = if (rootGranted) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = if (rootGranted) "Root 已授权（免跳转悬浮窗 + 防杀后台）" else "未获取 Root 权限",
+                                fontSize = 13.sp,
+                                color = if (rootGranted) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                            TextButton(
+                                enabled = !rootBusy,
+                                onClick = { requestRootAndEnhance(silentIfFailed = false) }
+                            ) {
+                                Text(
+                                    text = when {
+                                        rootBusy -> "授权中..."
+                                        rootGranted -> "重新应用"
+                                        else -> "获取 Root"
+                                    }
+                                )
+                            }
+                        }
+                    }
+
                     TabRow(selectedTabIndex = mainPage) {
                         Tab(
                             selected = mainPage == 0,
@@ -348,13 +400,7 @@ class MainActivity : ComponentActivity() {
                                     onCursorColorSelected(color)
                                 },
                                 onStartService = {
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
-                                        val intent = Intent(
-                                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                                            Uri.parse("package:$packageName")
-                                        )
-                                        startActivityForResult(intent, OVERLAY_PERMISSION_REQUEST_CODE)
-                                    } else {
+                                    ensureOverlayAndRun(OVERLAY_PERMISSION_REQUEST_CODE) {
                                         startPointerService()
                                     }
                                 },
@@ -408,7 +454,11 @@ class MainActivity : ComponentActivity() {
                                     pushLuaStyle()
                                 },
                                 onToggleEdit = { toggleLuaEdit() },
-                                onStart = { startLuaLog() },
+                                onStart = {
+                                    ensureOverlayAndRun(OVERLAY_PERMISSION_LUA_REQUEST_CODE) {
+                                        startLuaLog()
+                                    }
+                                },
                                 onStop = { stopLuaLog() }
                             )
                         }
@@ -429,6 +479,67 @@ class MainActivity : ComponentActivity() {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.canDrawOverlays(this)) {
                 startLuaLog()
             }
+        }
+    }
+
+    // ---- Root 授权与增强 ----
+
+    private fun requestRootAndEnhance(silentIfFailed: Boolean = false) {
+        if (rootBusy) return
+        rootBusy = true
+        lifecycleScope.launch {
+            val ok = RootHelper.requestRoot()
+            rootGranted = ok
+            if (ok) {
+                RootHelper.applyVPointerEnhancements(this@MainActivity)
+                Toast.makeText(
+                    this@MainActivity,
+                    "Root 授权成功，已自动配置悬浮窗与后台白名单",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else if (!silentIfFailed) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Root 授权失败或设备未 Root",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            rootBusy = false
+        }
+    }
+
+    /**
+     * 优先用 Root 静默授予悬浮窗权限；无 Root 时回退到系统设置页
+     */
+    private fun ensureOverlayAndRun(requestCode: Int, action: () -> Unit) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)) {
+            action()
+            return
+        }
+        if (rootGranted) {
+            lifecycleScope.launch {
+                RootHelper.grantOverlayPermission(this@MainActivity)
+                delay(150)
+                if (Settings.canDrawOverlays(this@MainActivity)) {
+                    action()
+                } else {
+                    startActivityForResult(
+                        Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        ),
+                        requestCode
+                    )
+                }
+            }
+        } else {
+            startActivityForResult(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                ),
+                requestCode
+            )
         }
     }
 
@@ -544,16 +655,6 @@ class MainActivity : ComponentActivity() {
      * 所以这里只做「权限校验 + 下发显示参数」。
      */
     private fun startLuaLog() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-            startActivityForResult(
-                Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                ),
-                OVERLAY_PERMISSION_LUA_REQUEST_CODE
-            )
-            return
-        }
         luaLogStore.filter = luaFilter
         luaLogStore.lines = luaLines.toInt()
         luaLogStore.fontSp = luaFontSp.toInt()
@@ -654,5 +755,74 @@ class MainActivity : ComponentActivity() {
         private const val OVERLAY_PERMISSION_REQUEST_CODE = 1234
         private const val OVERLAY_PERMISSION_LUA_REQUEST_CODE = 1235
         const val EXTRA_DISPLAY_ID = "display_id"
+    }
+}
+
+private object RootHelper {
+
+    @Volatile
+    var isRootGranted: Boolean = false
+        private set
+
+    /**
+     * 请求 Root 权限（会触发 Magisk / KernelSU / APatch 授权弹窗）
+     */
+    suspend fun requestRoot(): Boolean = withContext(Dispatchers.IO) {
+        val result = exec("id")
+        val granted = result.contains("uid=0")
+        isRootGranted = granted
+        granted
+    }
+
+    /**
+     * 以 Root 权限执行单条或多条 Shell 命令
+     */
+    suspend fun exec(vararg commands: String): String = withContext(Dispatchers.IO) {
+        val output = StringBuilder()
+        var process: Process? = null
+        try {
+            process = ProcessBuilder("su").redirectErrorStream(true).start()
+            DataOutputStream(process.outputStream).use { os ->
+                for (cmd in commands) {
+                    os.writeBytes("$cmd\n")
+                }
+                os.writeBytes("exit\n")
+                os.flush()
+            }
+            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+                var line: String?
+                while (reader.readLine().also { line = it } != null) {
+                    output.append(line).append("\n")
+                }
+            }
+            process.waitFor()
+        } catch (e: Exception) {
+            return@withContext "ERROR: ${e.message}"
+        } finally {
+            process?.destroy()
+        }
+        output.toString().trim()
+    }
+
+    /**
+     * 静默授予悬浮窗权限
+     */
+    suspend fun grantOverlayPermission(context: Context): Boolean {
+        if (!isRootGranted) return false
+        exec("appops set ${context.packageName} SYSTEM_ALERT_WINDOW allow")
+        return true
+    }
+
+    /**
+     * 一键增强：授予悬浮窗权限 + 加入电池优化白名单（防后台被杀）
+     */
+    suspend fun applyVPointerEnhancements(context: Context): Boolean {
+        if (!isRootGranted) return false
+        val pkg = context.packageName
+        exec(
+            "appops set $pkg SYSTEM_ALERT_WINDOW allow",
+            "dumpsys deviceidle whitelist +$pkg"
+        )
+        return true
     }
 }
