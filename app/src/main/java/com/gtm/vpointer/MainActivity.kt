@@ -1,22 +1,34 @@
 package com.gtm.vpointer
 
+import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Display
+import android.view.ViewGroup
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,8 +43,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.gtm.vpointer.lua.LuaLogService
@@ -100,6 +115,21 @@ class MainActivity : ComponentActivity() {
     private val pickCursorImage =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
             if (uri != null) onCustomImagePicked(uri)
+        }
+
+    // 内嵌 WebView 文件选择回调（支持板端网页上传配置/固件）
+    private var webFilePathCallback: ValueCallback<Array<Uri>>? = null
+    private val pickWebFile =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val callback = webFilePathCallback
+            webFilePathCallback = null
+            if (callback != null) {
+                val uris = WebChromeClient.FileChooserParams.parseResult(
+                    result.resultCode,
+                    result.data
+                )
+                callback.onReceiveValue(uris)
+            }
         }
 
     private val statusReceiver = object : BroadcastReceiver() {
@@ -358,12 +388,12 @@ class MainActivity : ComponentActivity() {
                         Tab(
                             selected = mainPage == 0,
                             onClick = { mainPage = 0 },
-                            text = { Text("虚拟光标") }
+                            text = { Text("虚拟光标", maxLines = 1, fontSize = 13.sp) }
                         )
                         Tab(
                             selected = mainPage == 1,
                             onClick = { mainPage = 1 },
-                            text = { Text("端口转发") }
+                            text = { Text("端口转发", maxLines = 1, fontSize = 13.sp) }
                         )
                         Tab(
                             selected = mainPage == 2,
@@ -371,7 +401,12 @@ class MainActivity : ComponentActivity() {
                                 mainPage = 2
                                 refreshLuaNics()
                             },
-                            text = { Text("Lua 日志") }
+                            text = { Text("Lua 日志", maxLines = 1, fontSize = 13.sp) }
+                        )
+                        Tab(
+                            selected = mainPage == 3,
+                            onClick = { mainPage = 3 },
+                            text = { Text("板端网页", maxLines = 1, fontSize = 13.sp) }
                         )
                     }
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -422,7 +457,7 @@ class MainActivity : ComponentActivity() {
                                 onStart = { startForward() },
                                 onStop = { stopForward() }
                             )
-                            else -> LuaLogScreen(
+                            2 -> LuaLogScreen(
                                 targetHost = LuaLogService.TARGET_HOST,
                                 targetPort = LuaLogService.TARGET_PORT,
                                 nics = luaNics,
@@ -461,10 +496,37 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onStop = { stopLuaLog() }
                             )
+                            else -> BoardWebScreen(
+                                url = BOARD_WEB_URL,
+                                onShowFileChooser = { callback, params ->
+                                    handleWebFileChooser(callback, params)
+                                }
+                            )
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun handleWebFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>?,
+        fileChooserParams: WebChromeClient.FileChooserParams?
+    ): Boolean {
+        webFilePathCallback?.onReceiveValue(null)
+        webFilePathCallback = filePathCallback
+        return try {
+            val intent = fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+            }
+            pickWebFile.launch(intent)
+            true
+        } catch (e: Exception) {
+            webFilePathCallback?.onReceiveValue(null)
+            webFilePathCallback = null
+            Toast.makeText(this, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
+            false
         }
     }
 
@@ -743,6 +805,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        unbindBoardNetwork(this)
+        webFilePathCallback?.onReceiveValue(null)
+        webFilePathCallback = null
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(forwardReceiver) } catch (_: Exception) {}
         try { unregisterReceiver(nicsReceiver) } catch (_: Exception) {}
@@ -755,6 +820,206 @@ class MainActivity : ComponentActivity() {
         private const val OVERLAY_PERMISSION_REQUEST_CODE = 1234
         private const val OVERLAY_PERMISSION_LUA_REQUEST_CODE = 1235
         const val EXTRA_DISPLAY_ID = "display_id"
+        private const val BOARD_WEB_URL = "http://192.168.73.1:80/"
+        private const val BOARD_SUBNET_PREFIX = "192.168.73."
+    }
+}
+
+/**
+ * 尝试将当前进程的网络路由绑定到 192.168.73.x 所在网卡（如 USB RNDIS/ETH），
+ * 解决同时开 Wi-Fi/流量时 WebView 默认走外网网卡而无法访问 192.168.73.1 的问题。
+ * 返回匹配到的网卡名，未找到时解除绑定并返回 null。
+ */
+private fun bindToBoardNetwork(context: Context): String? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
+    return runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        @Suppress("DEPRECATION")
+        val networks = cm.allNetworks
+        for (network in networks) {
+            val lp = cm.getLinkProperties(network) ?: continue
+            val matched = lp.linkAddresses.any { la ->
+                la.address?.hostAddress?.startsWith("192.168.73.") == true
+            }
+            if (matched) {
+                cm.bindProcessToNetwork(network)
+                return@runCatching lp.interfaceName ?: "192.168.73.x"
+            }
+        }
+        cm.bindProcessToNetwork(null)
+        null
+    }.getOrNull()
+}
+
+private fun unbindBoardNetwork(context: Context) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+    runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        cm.bindProcessToNetwork(null)
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun BoardWebScreen(
+    url: String,
+    onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean
+) {
+    val context = LocalContext.current
+    // 在 WebView 创建前先尝试绑定到 192.168.73.x 网卡
+    var boundNic by remember { mutableStateOf(bindToBoardNetwork(context)) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var canGoBack by remember { mutableStateOf(false) }
+    var progress by remember { mutableStateOf(0) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+
+    // 切离本页时自动释放 WebView 并恢复系统默认网络路由
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            } catch (_: Exception) {
+            }
+            webViewRef = null
+            unbindBoardNetwork(context)
+        }
+    }
+
+    // 拦截系统返回键：网页可后退时优先后退网页
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 顶部工具栏
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                val statusLabel = when {
+                    loadError != null -> "加载失败: $loadError"
+                    progress in 1..99 -> "加载中 $progress% · ${boundNic ?: "默认路由"}"
+                    boundNic != null -> "192.168.73.1:80 ($boundNic)"
+                    else -> "192.168.73.1:80 (未检测到板端网卡)"
+                }
+                Text(
+                    text = statusLabel,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (loadError != null) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.weight(1f).padding(end = 4.dp)
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(
+                        enabled = canGoBack,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = { webViewRef?.goBack() }
+                    ) {
+                        Text("后退", fontSize = 12.sp)
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = {
+                            loadError = null
+                            boundNic = bindToBoardNetwork(context)
+                            webViewRef?.loadUrl(url)
+                        }
+                    ) {
+                        Text("主页", fontSize = 12.sp)
+                    }
+                    TextButton(
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        onClick = {
+                            loadError = null
+                            boundNic = bindToBoardNetwork(context)
+                            val wv = webViewRef
+                            if (wv != null) {
+                                if (wv.url.isNullOrBlank()) wv.loadUrl(url) else wv.reload()
+                            }
+                        }
+                    ) {
+                        Text("刷新", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
+
+        // 内嵌 WebView
+        AndroidView(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = true
+                        databaseEnabled = true
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        cacheMode = WebSettings.LOAD_DEFAULT
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                            loadError = null
+                            canGoBack = view?.canGoBack() == true
+                        }
+
+                        override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                            canGoBack = view?.canGoBack() == true
+                        }
+
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            if (request?.isForMainFrame == true) {
+                                val desc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                    error?.description?.toString()
+                                } else {
+                                    null
+                                }
+                                loadError = desc ?: "连接失败"
+                            }
+                        }
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            progress = newProgress
+                        }
+
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            filePathCallback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?
+                        ): Boolean {
+                            return onShowFileChooser(filePathCallback, fileChooserParams)
+                        }
+                    }
+                    webViewRef = this
+                    loadUrl(url)
+                }
+            }
+        )
     }
 }
 
