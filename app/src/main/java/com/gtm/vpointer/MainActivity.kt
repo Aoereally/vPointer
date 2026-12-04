@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process as AndroidProcess
 import android.provider.Settings
 import android.view.Display
 import android.view.ViewGroup
@@ -334,7 +335,7 @@ class MainActivity : ComponentActivity() {
             registerReceiver(luaEditReceiver, luaEditFilter)
         }
 
-        // 首次启动自动尝试请求 Root 权限并配置悬浮窗/后台白名单
+        // 首次启动自动尝试请求 Root 权限并配置悬浮窗/高优先级保活
         if (savedInstanceState == null) {
             requestRootAndEnhance(silentIfFailed = true)
         }
@@ -363,7 +364,7 @@ class MainActivity : ComponentActivity() {
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (rootGranted) "Root 已授权（免跳转悬浮窗 + 防杀后台）" else "未获取 Root 权限",
+                                text = if (rootGranted) "Root 已授权（免跳转悬浮窗 + 高优先级保活）" else "未获取 Root 权限",
                                 fontSize = 13.sp,
                                 color = if (rootGranted) {
                                     MaterialTheme.colorScheme.onPrimaryContainer
@@ -378,7 +379,7 @@ class MainActivity : ComponentActivity() {
                                 Text(
                                     text = when {
                                         rootBusy -> "授权中..."
-                                        rootGranted -> "重新应用"
+                                        rootGranted -> "重新提权"
                                         else -> "获取 Root"
                                     }
                                 )
@@ -560,9 +561,15 @@ class MainActivity : ComponentActivity() {
             rootGranted = ok
             if (ok) {
                 RootHelper.applyVPointerEnhancements(this@MainActivity)
+                if (serviceState == ServiceState.RUNNING) {
+                    startService(
+                        Intent(this@MainActivity, PointerService::class.java)
+                            .setAction(PointerService.ACTION_BOOST_PRIORITY)
+                    )
+                }
                 Toast.makeText(
                     this@MainActivity,
-                    "Root 授权成功，已自动配置悬浮窗与后台白名单",
+                    "Root 授权成功，已启用高优先级进程保活与白名单",
                     Toast.LENGTH_SHORT
                 ).show()
             } else if (!silentIfFailed) {
@@ -1116,14 +1123,26 @@ private object RootHelper {
     }
 
     /**
-     * 一键增强：授予悬浮窗权限 + 加入电池优化白名单（防后台被杀）
+     * 一键增强：授予悬浮窗权限 + 后台运行许可 + 电池白名单 + 进程高优先级保活
      */
     suspend fun applyVPointerEnhancements(context: Context): Boolean {
         if (!isRootGranted) return false
         val pkg = context.packageName
+        val pid = AndroidProcess.myPid()
+        val uid = AndroidProcess.myUid()
         exec(
             "appops set $pkg SYSTEM_ALERT_WINDOW allow",
-            "dumpsys deviceidle whitelist +$pkg"
+            "appops set $pkg RUN_IN_BACKGROUND allow",
+            "appops set $pkg RUN_ANY_IN_BACKGROUND allow",
+            "dumpsys deviceidle whitelist +$pkg",
+            "am set-standby-bucket $pkg active",
+            "echo -1000 > /proc/$pid/oom_score_adj 2>/dev/null",
+            "echo -17 > /proc/$pid/oom_adj 2>/dev/null",
+            "echo 0 > /sys/fs/cgroup/uid_$uid/pid_$pid/cgroup.freeze 2>/dev/null",
+            "echo 0 > /sys/fs/cgroup/uid_$uid/cgroup.freeze 2>/dev/null",
+            "echo $pid > /dev/cpuset/top-app/cgroup.procs 2>/dev/null",
+            "echo $pid > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null",
+            "echo $pid > /dev/stune/top-app/cgroup.procs 2>/dev/null"
         )
         return true
     }

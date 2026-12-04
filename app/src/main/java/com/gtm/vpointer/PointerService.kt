@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Display
@@ -24,10 +25,15 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.BufferedReader
+import java.io.DataOutputStream
+import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -56,6 +62,13 @@ class PointerService : Service() {
         // 服务运行期间切换实验性实心光标模式（关闭触摸穿透 + 不透明）的热更新 action
         const val ACTION_UPDATE_SOLID_CURSOR = "com.gtm.vpointer.UPDATE_SOLID_CURSOR"
         const val EXTRA_SOLID_CURSOR = "solid_cursor"
+
+        // 服务运行期间（重新）触发 Root 进程高优先级保活
+        const val ACTION_BOOST_PRIORITY = "com.gtm.vpointer.BOOST_PRIORITY"
+
+        // 定期刷新进程优先级的间隔：Android 切换应用时可能重置 oom_score_adj/cpuset，
+        // 复用同一个常驻 su 进程定时校准，既不会重复弹出 Root 授权提示，又能维持最高优先级。
+        private const val ROOT_PRIORITY_REFRESH_MS = 10_000L
 
         // 光标窗口相对坐标的固定偏移，内外屏一致、始终生效：
         // 触摸点落在光标窗口之外，点击才能穿透到下方应用
@@ -87,6 +100,13 @@ class PointerService : Service() {
     // 实心光标：只影响两件事——是否带 FLAG_NOT_TOUCHABLE、透明度 0.75/1。
     // 4px 窗口偏移与开关无关，内外屏始终保留。默认开启，持久化在 CursorIconStore。
     private var solidCursor = true
+
+    // Root 高优先级守护状态（使用单常驻 su 进程，避免定时执行时反复触发授权弹窗/吐司）
+    @Volatile
+    private var rootPriorityActive = false
+    private var rootPriorityJob: Job? = null
+    private var rootSuProcess: Process? = null
+    private var rootSuOutput: DataOutputStream? = null
 
     // 延迟到 onCreate 创建，失败时可回滚
     private var socket: DatagramSocket? = null
@@ -256,6 +276,12 @@ class PointerService : Service() {
         }
     }
 
+    private fun buildRunningMessage(): String {
+        val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
+        val prioSuffix = if (rootPriorityActive) " · Root高优先级" else ""
+        return "服务运行中 (6533/6534/6535$hostInfoSuffix$prioSuffix)"
+    }
+
     private fun sendStatusBroadcast(status: String, message: String) {
         android.util.Log.d("PointerService", "Status: $status - $message")
         val intent = Intent(ACTION_STATUS).apply {
@@ -285,6 +311,12 @@ class PointerService : Service() {
             solidCursor = intent.getBooleanExtra(EXTRA_SOLID_CURSOR, solidCursor)
             android.util.Log.d("PointerService", "ACTION_UPDATE_SOLID_CURSOR solid=$solidCursor")
             renderer?.setSolidCursor(solidCursor)
+            return START_STICKY
+        }
+
+        // 热触发 Root 高优先级保活（例如服务已启动后才手动授予 Root）
+        if (intent?.action == ACTION_BOOST_PRIORITY) {
+            startRootPriorityKeeper(forceRestart = true)
             return START_STICKY
         }
 
@@ -318,12 +350,118 @@ class PointerService : Service() {
             startTcpServer()
             startHostInfoServer()
             startDisplayListener()
+            startRootPriorityKeeper()
         }
 
-        val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
-        sendStatusBroadcast(STATUS_RUNNING, "服务运行中 (6533/6534/6535$hostInfoSuffix)")
+        sendStatusBroadcast(STATUS_RUNNING, buildRunningMessage())
         android.util.Log.d("PointerService", "onStartCommand completed, returning START_STICKY")
         return START_STICKY
+    }
+
+    /**
+     * 通过单一常驻 su 进程提升并维持当前虚拟光标进程的系统优先级：
+     * 1. oom_score_adj = -1000（最高免杀等级，防止被 LMKD / 内存回收清理）
+     * 2. cgroup.freeze = 0（防止切入后台或玩游戏时被系统冻结进程）
+     * 3. 移入 top-app cpuset / cpuctl / stune 调度组（防止被限频绑定小核导致光标掉帧）
+     * 4. 所有线程（UI 渲染 + 250Hz UDP/TCP 接收协程）renice 到 -20 最高普通调度优先级
+     */
+    private fun startRootPriorityKeeper(forceRestart: Boolean = false) {
+        if (!forceRestart && rootPriorityJob?.isActive == true) return
+        stopRootPriorityKeeper()
+
+        val pid = AndroidProcess.myPid()
+        val uid = AndroidProcess.myUid()
+        val pkg = packageName
+
+        rootPriorityJob = serviceScope.launch {
+            try {
+                val process = ProcessBuilder("su").redirectErrorStream(true).start()
+                val os = DataOutputStream(process.outputStream)
+                val reader = BufferedReader(InputStreamReader(process.inputStream))
+                rootSuProcess = process
+                rootSuOutput = os
+
+                // 校验是否真正取得 uid=0
+                os.writeBytes("id\n")
+                os.flush()
+                val idLine = reader.readLine()
+                if (idLine == null || !idLine.contains("uid=0")) {
+                    android.util.Log.w("PointerService", "Root priority keeper: su denied ($idLine)")
+                    stopRootPriorityKeeper()
+                    return@launch
+                }
+
+                // 进程级策略（只需执行一次）
+                os.writeBytes(
+                    "appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                    "appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
+                    "dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1; " +
+                    "am set-standby-bucket $pkg active >/dev/null 2>&1\n"
+                )
+                os.flush()
+
+                // 首次立即提权
+                writeBoostCommands(os, pid, uid)
+                rootPriorityActive = true
+                android.util.Log.d("PointerService", "Root priority keeper active for pid=$pid uid=$uid")
+                sendStatusBroadcast(STATUS_RUNNING, buildRunningMessage())
+
+                // 每 10 秒通过同一个 su 通道重新校准，防止切应用后 AMS 重置 oom_score_adj 与 cpuset
+                while (isActive) {
+                    delay(ROOT_PRIORITY_REFRESH_MS)
+                    writeBoostCommands(os, pid, uid)
+                }
+            } catch (e: Exception) {
+                if (isActive) {
+                    android.util.Log.w("PointerService", "Root priority keeper stopped: ${e.message}")
+                }
+            } finally {
+                rootPriorityActive = false
+            }
+        }
+    }
+
+    private fun writeBoostCommands(os: DataOutputStream, pid: Int, uid: Int) {
+        val script = buildString {
+            // 1. 防止 LMKD / OOM 查杀（-1000 为系统核心级免杀）
+            append("echo -1000 > /proc/$pid/oom_score_adj 2>/dev/null; ")
+            append("echo -17 > /proc/$pid/oom_adj 2>/dev/null; ")
+            // 2. 解除可能被系统挂起的 cgroup v2 冻结状态
+            append("echo 0 > /sys/fs/cgroup/uid_$uid/pid_$pid/cgroup.freeze 2>/dev/null; ")
+            append("echo 0 > /sys/fs/cgroup/uid_$uid/cgroup.freeze 2>/dev/null; ")
+            // 3. 移入 top-app CPU/调度组，避免后台被限小核导致 250Hz 光标卡顿
+            append("echo $pid > /dev/cpuset/top-app/cgroup.procs 2>/dev/null; ")
+            append("echo $pid > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null; ")
+            append("echo $pid > /dev/stune/top-app/cgroup.procs 2>/dev/null; ")
+            // 4. 提升主线程及全部网络/渲染子线程调度优先级 (nice -20)
+            append("for tid in /proc/$pid/task/*; do ")
+            append("t=\${tid##*/}; ")
+            append("renice -n -20 -p \$t >/dev/null 2>&1 || renice -20 \$t >/dev/null 2>&1; ")
+            append("echo \$t > /dev/cpuset/top-app/tasks 2>/dev/null; ")
+            append("echo \$t > /dev/cpuctl/top-app/tasks 2>/dev/null; ")
+            append("echo \$t > /dev/stune/top-app/tasks 2>/dev/null; ")
+            append("done\n")
+        }
+        os.writeBytes(script)
+        os.flush()
+    }
+
+    private fun stopRootPriorityKeeper() {
+        rootPriorityJob?.cancel()
+        rootPriorityJob = null
+        try {
+            rootSuOutput?.writeBytes("exit\n")
+            rootSuOutput?.flush()
+            rootSuOutput?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            rootSuProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        rootSuOutput = null
+        rootSuProcess = null
+        rootPriorityActive = false
     }
 
     private fun createFloatingPointer() {
@@ -909,6 +1047,7 @@ class PointerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopRootPriorityKeeper()
         stopForeground(STOP_FOREGROUND_REMOVE)
         removeExistingPointer()
         socket?.close(); socket = null
