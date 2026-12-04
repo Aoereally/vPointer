@@ -71,8 +71,11 @@ class PointerService : Service() {
         private const val DEBUG_PACKET_LOG = false
 
         // 定期刷新进程优先级的间隔：Android 切换应用时可能重置 oom_score_adj/cpuset，
-        // 复用同一个常驻 su 进程定时校准，既不会重复弹出 Root 授权提示，又能维持最高优先级。
+        // 复用同一个常驻 su 进程定时校准，且热循环中避免 fork 外部进程造成 CPU 抖动。
         private const val ROOT_PRIORITY_REFRESH_MS = 10_000L
+
+        // 鼠标停止移动后 Choreographer 保持连续 VSync 采样的窗口时长
+        private const val VSYNC_KEEP_ALIVE_MS = 200L
 
         // 光标窗口相对坐标的固定偏移，内外屏一致、始终生效：
         // 触摸点落在光标窗口之外，点击才能穿透到下方应用
@@ -101,7 +104,7 @@ class PointerService : Service() {
 
     private var isShow = false
 
-    // 实心光标：只影响两件事——是否带 FLAG_NOT_TOUCHABLE、透明度 0.75/1。
+    // 实心光标：只影响两件事——是否带 FLAG_NOT_TOUCHABLE、透明度 0.79/1。
     // 4px 窗口偏移与开关无关，内外屏始终保留。默认开启，持久化在 CursorIconStore。
     private var solidCursor = true
 
@@ -152,42 +155,69 @@ class PointerService : Service() {
     // 所有网络协程跟随服务生命周期，避免服务停止后 GlobalScope 继续存活。
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // ---- 1000Hz 高回报率帧合并 + Choreographer VSync 同步 ----
-    // 鼠标/硬件映射 1kHz 发包时（每 1ms 一包），如果每包都直接 post 到主线程调用
-    // updateViewLayout（跨进程 Binder IPC），主线程队列会迅速积压导致严重拖影滞后。
-    // 改为网络线程原子覆写最新坐标槽，每帧 VSync 仅触发一次回调并消费最新坐标：
-    // 队列长度恒为 0，延迟压低到单帧内。
+    // ---- 1000Hz 高回报率无掉帧 VSync 连续采样管线 ----
+    // 1. 使用异步 Handler（Handler.createAsync），绕过 ViewRootImpl.scheduleTraversals()
+    //    插入的同步屏障，防止主线程忙碌时 VSync 回调被推迟一帧导致帧率腰斩。
+    // 2. 鼠标移动期间由 Choreographer 自驱动连续 VSync 回调（200ms 保活窗口），
+    //    避免每帧跨线程 Handler.post 跳转；停手 200ms 后自动休眠，零待机耗电。
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val asyncMainHandler = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        Handler.createAsync(Looper.getMainLooper())
+    } else {
+        mainHandler
+    }
     private val pointerStateLock = Any()
     private var pendingX = 0
     private var pendingY = 0
     private var pendingShow = 0
     private var pendingDown = 0
-    private val framePending = AtomicBoolean(false)
+    private var hasNewEvent = false
+    @Volatile
+    private var lastPacketElapsedMs = 0L
+    private val vsyncRunning = AtomicBoolean(false)
 
-    private val vsyncCallback = Choreographer.FrameCallback {
-        // 先复位标志再读取最新坐标，保证在渲染期间新到达的数据包会触发下一帧 VSync，绝不丢尾帧
-        framePending.set(false)
-        val x: Int
-        val y: Int
-        val show: Int
-        val down: Int
-        synchronized(pointerStateLock) {
-            x = pendingX
-            y = pendingY
-            show = pendingShow
-            down = pendingDown
+    private val vsyncCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val shouldApply: Boolean
+            val x: Int
+            val y: Int
+            val show: Int
+            val down: Int
+            synchronized(pointerStateLock) {
+                shouldApply = hasNewEvent
+                hasNewEvent = false
+                x = pendingX
+                y = pendingY
+                show = pendingShow
+                down = pendingDown
+            }
+            if (shouldApply) {
+                handlePointer(x, y, show, down)
+            }
+
+            // 鼠标活跃期内持续挂钩下一次 VSync，保证在每帧 CALLBACK_ANIMATION 阶段
+            // （紧邻 CALLBACK_TRAVERSAL 之前）零跳转消费微秒级最新坐标。
+            val idleMs = SystemClock.elapsedRealtime() - lastPacketElapsedMs
+            if (idleMs < VSYNC_KEEP_ALIVE_MS) {
+                Choreographer.getInstance().postFrameCallback(this)
+            } else {
+                vsyncRunning.set(false)
+                // 二次检查：防止在 set(false) 前一瞬间刚好写入新包导致漏掉尾帧
+                val missed = synchronized(pointerStateLock) { hasNewEvent }
+                if (missed && vsyncRunning.compareAndSet(false, true)) {
+                    Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
         }
-        handlePointer(x, y, show, down)
     }
 
-    private val scheduleVsyncRunnable = Runnable {
+    private val startVsyncRunnable = Runnable {
         Choreographer.getInstance().postFrameCallback(vsyncCallback)
     }
 
     /**
-     * 网络线程提交光标事件：覆写最新状态并合并到下一次 VSync。
-     * 即使上游以 1000Hz~8000Hz 发包，也不会在主线程堆积任何过期坐标。
+     * 网络线程提交光标事件：覆写最新状态槽；若 VSync 采样尚未运行则立即异步唤醒。
+     * 即使上游以 1000Hz~8000Hz 发包，主线程也不会堆积任何过期坐标或同步屏障阻塞。
      */
     private fun submitPointerEvent(x: Int, y: Int, show: Int, down: Int) {
         synchronized(pointerStateLock) {
@@ -195,14 +225,15 @@ class PointerService : Service() {
             pendingY = y
             pendingShow = show
             pendingDown = down
+            hasNewEvent = true
         }
-        if (framePending.compareAndSet(false, true)) {
-            mainHandler.post(scheduleVsyncRunnable)
+        lastPacketElapsedMs = SystemClock.elapsedRealtime()
+        if (vsyncRunning.compareAndSet(false, true)) {
+            asyncMainHandler.post(startVsyncRunnable)
         }
     }
 
-    // handlePointer 去重：坐标/按下状态未变化时跳过窗口更新（binder IPC），
-    // 控制端重复发包时避免无意义调用。
+    // handlePointer 去重：坐标/按下状态未变化时跳过窗口更新
     // 渲染器重建时需在 removeExistingPointer() 中重置，否则会跳过首次 setPosition。
     private var lastX = Int.MIN_VALUE
     private var lastY = Int.MIN_VALUE
@@ -334,7 +365,8 @@ class PointerService : Service() {
     private fun buildRunningMessage(): String {
         val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
         val prioSuffix = if (rootPriorityActive) " · Root高优先级" else ""
-        return "服务运行中 (6533/6534/6535$hostInfoSuffix$prioSuffix · VSync低延迟)"
+        val modeSuffix = if (solidCursor) "小窗" else "GPU极速"
+        return "服务运行中 (6533/6534/6535$hostInfoSuffix$prioSuffix · $modeSuffix)"
     }
 
     private fun sendStatusBroadcast(status: String, message: String) {
@@ -366,6 +398,7 @@ class PointerService : Service() {
             solidCursor = intent.getBooleanExtra(EXTRA_SOLID_CURSOR, solidCursor)
             android.util.Log.d("PointerService", "ACTION_UPDATE_SOLID_CURSOR solid=$solidCursor")
             renderer?.setSolidCursor(solidCursor)
+            sendStatusBroadcast(STATUS_RUNNING, buildRunningMessage())
             return START_STICKY
         }
 
@@ -418,7 +451,8 @@ class PointerService : Service() {
      * 1. oom_score_adj = -1000（最高免杀等级，防止被 LMKD / 内存回收清理）
      * 2. cgroup.freeze = 0（防止切入后台或玩游戏时被系统冻结进程）
      * 3. 移入 top-app cpuset / cpuctl / stune 调度组（防止被限频绑定小核导致光标掉帧）
-     * 4. 所有线程（UI 渲染 + 1000Hz UDP/TCP 接收线程）renice 到 -20 最高普通调度优先级
+     * 4. 首次将所有线程 renice 到 -20；后续每 10 秒仅做纯 sysfs 写入（零 fork 外部进程），
+     *    并持续排空 stdout 管道，避免周期性 CPU 抖动或管道阻塞。
      */
     private fun startRootPriorityKeeper(forceRestart: Boolean = false) {
         if (!forceRestart && rootPriorityJob?.isActive == true) return
@@ -446,25 +480,38 @@ class PointerService : Service() {
                     return@launch
                 }
 
-                // 进程级策略（只需执行一次）
+                // 持续排空 su 输出流，防止任意提示输出撑满 64KB 管道导致后续写入阻塞
+                launch {
+                    try {
+                        while (reader.readLine() != null) {
+                            // discard
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+
+                // 进程级策略 + 网络低延迟参数（只需执行一次）
                 os.writeBytes(
                     "appops set $pkg RUN_IN_BACKGROUND allow >/dev/null 2>&1; " +
                     "appops set $pkg RUN_ANY_IN_BACKGROUND allow >/dev/null 2>&1; " +
                     "dumpsys deviceidle whitelist +$pkg >/dev/null 2>&1; " +
-                    "am set-standby-bucket $pkg active >/dev/null 2>&1\n"
+                    "am set-standby-bucket $pkg active >/dev/null 2>&1; " +
+                    "echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null\n"
                 )
                 os.flush()
 
-                // 首次立即提权
-                writeBoostCommands(os, pid, uid)
+                // 首次全量提权（含全线程 renice -20）
+                writeBoostCommands(os, pid, uid, includeRenice = true)
                 rootPriorityActive = true
                 android.util.Log.d("PointerService", "Root priority keeper active for pid=$pid uid=$uid")
                 sendStatusBroadcast(STATUS_RUNNING, buildRunningMessage())
 
-                // 每 10 秒通过同一个 su 通道重新校准，防止切应用后 AMS 重置 oom_score_adj 与 cpuset
+                // 定时校准：每 10 秒纯内核节点写入（零 fork），每 6 次（60 秒）顺带补一次新线程 renice
+                var tick = 0
                 while (isActive) {
                     delay(ROOT_PRIORITY_REFRESH_MS)
-                    writeBoostCommands(os, pid, uid)
+                    tick++
+                    writeBoostCommands(os, pid, uid, includeRenice = (tick % 6 == 0))
                 }
             } catch (e: Exception) {
                 if (isActive) {
@@ -476,7 +523,12 @@ class PointerService : Service() {
         }
     }
 
-    private fun writeBoostCommands(os: DataOutputStream, pid: Int, uid: Int) {
+    private fun writeBoostCommands(
+        os: DataOutputStream,
+        pid: Int,
+        uid: Int,
+        includeRenice: Boolean
+    ) {
         val script = buildString {
             // 1. 防止 LMKD / OOM 查杀（-1000 为系统核心级免杀）
             append("echo -1000 > /proc/$pid/oom_score_adj 2>/dev/null; ")
@@ -484,18 +536,18 @@ class PointerService : Service() {
             // 2. 解除可能被系统挂起的 cgroup v2 冻结状态
             append("echo 0 > /sys/fs/cgroup/uid_$uid/pid_$pid/cgroup.freeze 2>/dev/null; ")
             append("echo 0 > /sys/fs/cgroup/uid_$uid/cgroup.freeze 2>/dev/null; ")
-            // 3. 移入 top-app CPU/调度组，避免后台被限小核导致 1000Hz 光标卡顿
+            // 3. 移入 top-app CPU/调度组（写入 cgroup.procs 一次移动整组进程，无需逐线程 fork）
             append("echo $pid > /dev/cpuset/top-app/cgroup.procs 2>/dev/null; ")
             append("echo $pid > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null; ")
             append("echo $pid > /dev/stune/top-app/cgroup.procs 2>/dev/null; ")
-            // 4. 提升主线程及全部网络/渲染子线程调度优先级 (nice -20)
-            append("for tid in /proc/$pid/task/*; do ")
-            append("t=\${tid##*/}; ")
-            append("renice -n -20 -p \$t >/dev/null 2>&1 || renice -20 \$t >/dev/null 2>&1; ")
-            append("echo \$t > /dev/cpuset/top-app/tasks 2>/dev/null; ")
-            append("echo \$t > /dev/cpuctl/top-app/tasks 2>/dev/null; ")
-            append("echo \$t > /dev/stune/top-app/tasks 2>/dev/null; ")
-            append("done\n")
+            if (includeRenice) {
+                // 4. 提升主线程及全部网络/渲染子线程调度优先级 (nice -20)
+                append("for tid in /proc/$pid/task/*; do ")
+                append("t=\${tid##*/}; ")
+                append("renice -n -20 -p \$t >/dev/null 2>&1 || renice -20 \$t >/dev/null 2>&1; ")
+                append("done; ")
+            }
+            append("\n")
         }
         os.writeBytes(script)
         os.flush()
@@ -528,7 +580,7 @@ class PointerService : Service() {
         if (display == null) {
             android.util.Log.w("PointerService", "Target display not found, falling back to DEFAULT_DISPLAY")
             targetDisplayId = Display.DEFAULT_DISPLAY
-            renderer = OverlayRenderer(this)
+            renderer = OverlayRenderer(this, displayManagerHelper.getDisplayById(Display.DEFAULT_DISPLAY))
             isShow = false
             return
         }
@@ -538,7 +590,7 @@ class PointerService : Service() {
         //         必须使用 Presentation 才能在指定 Display 上绘制。
         renderer = if (display.displayId == Display.DEFAULT_DISPLAY) {
             android.util.Log.d("PointerService", "Using OverlayRenderer for default display")
-            OverlayRenderer(this)
+            OverlayRenderer(this, display)
         } else {
             android.util.Log.d("PointerService", "Using PresentationRenderer for display ${display.displayId}")
             PresentationRenderer(this, display)
@@ -1135,9 +1187,9 @@ class PointerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(scheduleVsyncRunnable)
+        asyncMainHandler.removeCallbacks(startVsyncRunnable)
         runCatching { Choreographer.getInstance().removeFrameCallback(vsyncCallback) }
-        framePending.set(false)
+        vsyncRunning.set(false)
         stopRootPriorityKeeper()
         stopForeground(STOP_FOREGROUND_REMOVE)
         removeExistingPointer()
@@ -1181,28 +1233,35 @@ class PointerService : Service() {
     }
 
     /**
-     * 光标透明度：默认半透明（穿透模式下系统对遮挡触摸的窗口透明度有要求，<=0.8）；
-     * 实心模式完全不透明。
+     * 光标透明度：穿透模式设为 0.79f（严格 <= Android 12+ 的 0.80 触摸穿透上限，同时视觉接近不透明）；
+     * 实心模式完全不透明 1.0f。
      */
-    private fun cursorAlpha(solid: Boolean): Float = if (solid) 1f else 0.75f
+    private fun cursorAlpha(solid: Boolean): Float = if (solid) 1f else 0.79f
 
     private fun loadCursorDrawable(): android.graphics.drawable.Drawable =
         CursorImages.loadDrawable(this)
 
-    /** 创建光标 ImageView，左上角为锚点 */
+    /** 创建光标 ImageView，启用 GPU 硬件纹理缓存，左上角为锚点 */
     private fun createPointerImageView(): ImageView {
         return ImageView(this).apply {
             setImageDrawable(loadCursorDrawable())
+            setLayerType(View.LAYER_TYPE_HARDWARE, null)
             alpha = 0f
             pivotX = 0f
             pivotY = 0f
         }
     }
 
-    private fun fade(view: View, to: Float) {
-        val animator = ObjectAnimator.ofFloat(view, "alpha", view.alpha, to)
-        animator.duration = 200
-        animator.start()
+    /**
+     * 查找当前分辨率下最高刷新率的 Display.Mode，用于避免 LTPO/动态刷新率屏幕
+     * 在仅移动硬件鼠标（无触摸屏输入）时自动降频到 60Hz/30Hz/10Hz。
+     */
+    private fun findMaxRefreshMode(display: Display?): Display.Mode? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || display == null) return null
+        val cur = display.mode ?: return null
+        return display.supportedModes
+            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+            .maxByOrNull { it.refreshRate }
     }
 
     /**
@@ -1221,13 +1280,17 @@ class PointerService : Service() {
     }
 
     /**
-     * 内置屏：WindowManager 覆盖层（双模自适应）
-     * - 非实心（半透明穿透）模式：全屏 MATCH_PARENT + FLAG_NOT_TOUCHABLE + params.alpha=0.75f，
-     *   移动光标仅修改 imageView.translationX/Y（纯 GPU RenderThread 渲染，0 Binder IPC，极致跟手）。
-     * - 实心模式：小窗 WRAP_CONTENT + 4px 偏移（绕过 Android 12+ 0.8 透明度拦截），
-     *   配合 Choreographer VSync 合并，每帧最多 1 次 updateViewLayout。
+     * 内置屏：WindowManager 覆盖层（GPU 硬件加速 + 动态锁高刷）
+     * - 关键修复：Service 创建的悬浮窗默认不带 FLAG_HARDWARE_ACCELERATED，会导致全屏窗口走
+     *   CPU 软渲染（每帧重绘 10MB+ 2K 缓冲）引发严重掉帧；显式开启硬件加速 + 纹理缓存后，
+     *   非实心模式下移动光标仅为单次 GPU RenderNode 矩阵平移，0 Binder IPC。
+     * - 关键修复：光标显示时申请目标屏最高刷新率（preferredDisplayModeId / preferredRefreshRate），
+     *   防止 LTPO 屏幕在无手指触屏时自动降频到 60Hz/30Hz/10Hz；隐藏时自动释放。
      */
-    private inner class OverlayRenderer(context: Context) : PointerRenderer {
+    private inner class OverlayRenderer(
+        context: Context,
+        private val targetDisplay: Display?
+    ) : PointerRenderer {
         private val windowManager =
             context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         private val imageView = createPointerImageView()
@@ -1252,22 +1315,36 @@ class PointerService : Service() {
         private val windowLoc = IntArray(2)
         private var windowOffsetX = 0
         private var windowOffsetY = 0
+        private var fadeAnimator: ObjectAnimator? = null
 
         init {
             container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
                 if (!solid && attached) {
                     container.getLocationOnScreen(windowLoc)
-                    windowOffsetX = windowLoc[0]
-                    windowOffsetY = windowLoc[1]
+                    if (windowOffsetX != windowLoc[0] || windowOffsetY != windowLoc[1]) {
+                        windowOffsetX = windowLoc[0]
+                        windowOffsetY = windowLoc[1]
+                        imageView.translationX = (currentX + CURSOR_OFFSET_PX - windowOffsetX).toFloat()
+                        imageView.translationY = (currentY + CURSOR_OFFSET_PX - windowOffsetY).toFloat()
+                    }
                 }
             }
         }
 
-        /** 实心模式移除 FLAG_NOT_TOUCHABLE，让窗口拦截光标区域的触摸 */
+        private fun animateAlpha(to: Float, durationMs: Long) {
+            fadeAnimator?.cancel()
+            fadeAnimator = ObjectAnimator.ofFloat(imageView, "alpha", imageView.alpha, to).apply {
+                duration = durationMs
+                start()
+            }
+        }
+
+        /** 显式启用 FLAG_HARDWARE_ACCELERATED；实心模式移除 FLAG_NOT_TOUCHABLE */
         private fun buildFlags(): Int {
             var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
             if (!solid) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             return flags
         }
@@ -1285,7 +1362,6 @@ class PointerService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
-            // 窗口级透明度：非实心模式下设为 0.75f (<=0.8)，满足 Android 12+ 触摸穿透要求
             alpha = cursorAlpha(solid)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -1295,7 +1371,30 @@ class PointerService : Service() {
             }
         }
 
+        private fun applyRefreshRateLock(lock: Boolean): Boolean {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+            val targetModeId: Int
+            val targetHz: Float
+            if (lock) {
+                val best = findMaxRefreshMode(targetDisplay)
+                targetModeId = best?.modeId ?: 0
+                targetHz = best?.refreshRate ?: 0f
+            } else {
+                targetModeId = 0
+                targetHz = 0f
+            }
+            if (params.preferredDisplayModeId == targetModeId &&
+                params.preferredRefreshRate == targetHz
+            ) {
+                return false
+            }
+            params.preferredDisplayModeId = targetModeId
+            params.preferredRefreshRate = targetHz
+            return true
+        }
+
         override fun show() {
+            val hzChanged = applyRefreshRateLock(true)
             if (!attached) {
                 try {
                     windowManager.addView(container, params)
@@ -1303,15 +1402,19 @@ class PointerService : Service() {
                 } catch (e: Exception) {
                     android.util.Log.e("PointerService", "Overlay addView failed", e)
                 }
+            } else if (hzChanged) {
+                runCatching { windowManager.updateViewLayout(container, params) }
             }
             visible = true
-            // 透明度已由 params.alpha 控制，imageView 只需在 0f ↔ 1f 间淡入淡出
-            fade(imageView, 1f)
+            animateAlpha(1f, 80L)
         }
 
         override fun hide() {
             visible = false
-            fade(imageView, 0f)
+            animateAlpha(0f, 120L)
+            if (attached && applyRefreshRateLock(false)) {
+                runCatching { windowManager.updateViewLayout(container, params) }
+            }
         }
 
         override fun setPosition(x: Int, y: Int) {
@@ -1319,7 +1422,7 @@ class PointerService : Service() {
             currentY = y
             if (!attached) return
             if (!solid) {
-                // 全屏穿透模式：纯本地 GPU translation，0 Binder IPC，极致低延迟
+                // 全屏穿透模式：纯 GPU 硬件加速 translation，0 Binder IPC，极致低延迟
                 imageView.translationX = (x + CURSOR_OFFSET_PX - windowOffsetX).toFloat()
                 imageView.translationY = (y + CURSOR_OFFSET_PX - windowOffsetY).toFloat()
             } else {
@@ -1373,6 +1476,8 @@ class PointerService : Service() {
         }
 
         override fun destroy() {
+            fadeAnimator?.cancel()
+            fadeAnimator = null
             if (attached) {
                 try {
                     windowManager.removeView(container)
@@ -1384,22 +1489,32 @@ class PointerService : Service() {
         }
     }
 
-    /** 外接屏：Presentation（绑定到指定 Display） */
+    /** 外接屏：Presentation（绑定到指定 Display，开启硬件加速与最高刷新率） */
     private inner class PresentationRenderer(
         context: Context,
-        display: Display
+        private val targetDisplay: Display
     ) : PointerRenderer {
         // 按目标显示器密度缩放，使光标物理大小与内置屏一致
-        private val baseScale = densityScaleFor(display)
+        private val baseScale = densityScaleFor(targetDisplay)
         private var solid = this@PointerService.solidCursor
         private val imageView = createPointerImageView()
         private var visible = false
+        private var fadeAnimator: ObjectAnimator? = null
 
-        /** 实心模式移除 FLAG_NOT_TOUCHABLE，让窗口拦截光标区域的触摸 */
+        private fun animateAlpha(to: Float, durationMs: Long) {
+            fadeAnimator?.cancel()
+            fadeAnimator = ObjectAnimator.ofFloat(imageView, "alpha", imageView.alpha, to).apply {
+                duration = durationMs
+                start()
+            }
+        }
+
+        /** 显式启用 FLAG_HARDWARE_ACCELERATED；实心模式移除 FLAG_NOT_TOUCHABLE */
         private fun buildFlags(): Int {
             var flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                    WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
             if (!solid) flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             return flags
         }
@@ -1414,7 +1529,7 @@ class PointerService : Service() {
                 )
             )
         }
-        private val presentation = Presentation(context, display).apply {
+        private val presentation = Presentation(context, targetDisplay).apply {
             setCancelable(false)
             setContentView(container)
             window?.apply {
@@ -1435,6 +1550,12 @@ class PointerService : Service() {
                 lp.gravity = Gravity.TOP or Gravity.START
                 lp.x = 0
                 lp.y = 0
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    findMaxRefreshMode(targetDisplay)?.let { best ->
+                        lp.preferredDisplayModeId = best.modeId
+                        lp.preferredRefreshRate = best.refreshRate
+                    }
+                }
                 attributes = lp
             }
         }
@@ -1466,12 +1587,12 @@ class PointerService : Service() {
             imageView.scaleX = baseScale
             imageView.scaleY = baseScale
             visible = true
-            fade(imageView, cursorAlpha(solid))
+            animateAlpha(cursorAlpha(solid), 80L)
         }
 
         override fun hide() {
             visible = false
-            fade(imageView, 0f)
+            animateAlpha(0f, 120L)
         }
 
         override fun setPosition(x: Int, y: Int) {
@@ -1516,10 +1637,12 @@ class PointerService : Service() {
                     android.util.Log.e("PointerService", "Presentation update flags failed", e)
                 }
             }
-            if (visible) fade(imageView, cursorAlpha(solid))
+            if (visible) animateAlpha(cursorAlpha(solid), 80L)
         }
 
         override fun destroy() {
+            fadeAnimator?.cancel()
+            fadeAnimator = null
             try {
                 presentation.dismiss()
             } catch (e: Exception) {
