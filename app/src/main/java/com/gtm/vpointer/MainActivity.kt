@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
-import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -30,10 +29,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -43,7 +45,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -497,7 +499,11 @@ class MainActivity : ComponentActivity() {
                                 onStop = { stopLuaLog() }
                             )
                             else -> BoardWebScreen(
-                                url = BOARD_WEB_URL,
+                                listenPort = forwardListenPort,
+                                forwardRunning = forwardRunning,
+                                forwardStatusText = forwardStatusText,
+                                forwardStatusLevel = forwardStatusLevel,
+                                onStartForward = { startForward() },
                                 onShowFileChooser = { callback, params ->
                                     handleWebFileChooser(callback, params)
                                 }
@@ -805,7 +811,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        unbindBoardNetwork(this)
         webFilePathCallback?.onReceiveValue(null)
         webFilePathCallback = null
         try { unregisterReceiver(statusReceiver) } catch (_: Exception) {}
@@ -820,60 +825,95 @@ class MainActivity : ComponentActivity() {
         private const val OVERLAY_PERMISSION_REQUEST_CODE = 1234
         private const val OVERLAY_PERMISSION_LUA_REQUEST_CODE = 1235
         const val EXTRA_DISPLAY_ID = "display_id"
-        private const val BOARD_WEB_URL = "http://192.168.73.1:80/"
-        private const val BOARD_SUBNET_PREFIX = "192.168.73."
     }
 }
 
 /**
- * 尝试将当前进程的网络路由绑定到 192.168.73.x 所在网卡（如 USB RNDIS/ETH），
- * 解决同时开 Wi-Fi/流量时 WebView 默认走外网网卡而无法访问 192.168.73.1 的问题。
- * 返回匹配到的网卡名，未找到时解除绑定并返回 null。
+ * 板载网页内嵌页：通过本机 PortForwardService 转发的端口访问 192.168.73.1:80
+ * （实际请求 http://127.0.0.1:<listenPort>/，由端口转发服务自动路由至板端网卡）。
  */
-private fun bindToBoardNetwork(context: Context): String? {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return null
-    return runCatching {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        @Suppress("DEPRECATION")
-        val networks = cm.allNetworks
-        for (network in networks) {
-            val lp = cm.getLinkProperties(network) ?: continue
-            val matched = lp.linkAddresses.any { la ->
-                la.address?.hostAddress?.startsWith("192.168.73.") == true
-            }
-            if (matched) {
-                cm.bindProcessToNetwork(network)
-                return@runCatching lp.interfaceName ?: "192.168.73.x"
-            }
-        }
-        cm.bindProcessToNetwork(null)
-        null
-    }.getOrNull()
-}
-
-private fun unbindBoardNetwork(context: Context) {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
-    runCatching {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        cm.bindProcessToNetwork(null)
-    }
-}
-
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun BoardWebScreen(
-    url: String,
+    listenPort: String,
+    forwardRunning: Boolean,
+    forwardStatusText: String,
+    forwardStatusLevel: ForwardStatus,
+    onStartForward: () -> Unit,
     onShowFileChooser: (ValueCallback<Array<Uri>>?, WebChromeClient.FileChooserParams?) -> Boolean
 ) {
-    val context = LocalContext.current
-    // 在 WebView 创建前先尝试绑定到 192.168.73.x 网卡
-    var boundNic by remember { mutableStateOf(bindToBoardNetwork(context)) }
+    val portNum = listenPort.toIntOrNull()?.takeIf { it in 1024..65535 } ?: 8000
+    val targetUrl = "http://127.0.0.1:$portNum/"
+
+    // 若端口转发服务已在后台运行但 Activity 重建尚未收到状态，允许用户手动直接打开
+    var forceShowWeb by remember { mutableStateOf(false) }
+    val showWeb = forwardRunning || forceShowWeb
+
+    if (!showWeb) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = "端口转发尚未开启",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "开启后将通过 http://127.0.0.1:$portNum\n转发访问板载网页 192.168.73.1:80",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+            if (forwardStatusLevel == ForwardStatus.ERROR && forwardStatusText.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = forwardStatusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    textAlign = TextAlign.Center
+                )
+            }
+            Spacer(modifier = Modifier.height(20.dp))
+            Button(onClick = onStartForward) {
+                Text("一键开启端口转发并打开网页")
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            TextButton(onClick = { forceShowWeb = true }) {
+                Text("转发已在运行？直接加载 127.0.0.1:$portNum")
+            }
+        }
+        return
+    }
+
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastLoadedUrl by remember { mutableStateOf<String?>(null) }
     var canGoBack by remember { mutableStateOf(false) }
     var progress by remember { mutableStateOf(0) }
     var loadError by remember { mutableStateOf<String?>(null) }
 
-    // 切离本页时自动释放 WebView 并恢复系统默认网络路由
+    // 监听端口变化时自动切到新端口
+    LaunchedEffect(targetUrl, webViewRef) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (lastLoadedUrl != targetUrl) {
+            lastLoadedUrl = targetUrl
+            loadError = null
+            wv.loadUrl(targetUrl)
+        }
+    }
+
+    // 板端网卡刚恢复上线且当前处于加载失败状态时，自动重新加载
+    LaunchedEffect(forwardStatusLevel) {
+        if (forwardStatusLevel == ForwardStatus.OK && loadError != null) {
+            loadError = null
+            webViewRef?.loadUrl(targetUrl)
+        }
+    }
+
+    // 离开本页时释放 WebView 资源
     DisposableEffect(Unit) {
         onDispose {
             try {
@@ -882,7 +922,7 @@ private fun BoardWebScreen(
             } catch (_: Exception) {
             }
             webViewRef = null
-            unbindBoardNetwork(context)
+            lastLoadedUrl = null
         }
     }
 
@@ -906,9 +946,9 @@ private fun BoardWebScreen(
             ) {
                 val statusLabel = when {
                     loadError != null -> "加载失败: $loadError"
-                    progress in 1..99 -> "加载中 $progress% · ${boundNic ?: "默认路由"}"
-                    boundNic != null -> "192.168.73.1:80 ($boundNic)"
-                    else -> "192.168.73.1:80 (未检测到板端网卡)"
+                    progress in 1..99 -> "加载中 $progress% · 127.0.0.1:$portNum"
+                    forwardStatusLevel == ForwardStatus.WARN -> "等待板端网卡 · 127.0.0.1:$portNum"
+                    else -> "127.0.0.1:$portNum → 192.168.73.1:80"
                 }
                 Text(
                     text = statusLabel,
@@ -934,8 +974,7 @@ private fun BoardWebScreen(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         onClick = {
                             loadError = null
-                            boundNic = bindToBoardNetwork(context)
-                            webViewRef?.loadUrl(url)
+                            webViewRef?.loadUrl(targetUrl)
                         }
                     ) {
                         Text("主页", fontSize = 12.sp)
@@ -944,10 +983,9 @@ private fun BoardWebScreen(
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                         onClick = {
                             loadError = null
-                            boundNic = bindToBoardNetwork(context)
                             val wv = webViewRef
                             if (wv != null) {
-                                if (wv.url.isNullOrBlank()) wv.loadUrl(url) else wv.reload()
+                                if (wv.url.isNullOrBlank()) wv.loadUrl(targetUrl) else wv.reload()
                             }
                         }
                     ) {
@@ -1016,7 +1054,6 @@ private fun BoardWebScreen(
                         }
                     }
                     webViewRef = this
-                    loadUrl(url)
                 }
             }
         )
