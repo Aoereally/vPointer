@@ -16,6 +16,7 @@ import android.os.Looper
 import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.util.DisplayMetrics
+import android.view.Choreographer
 import android.view.Display
 import android.view.Gravity
 import android.view.Surface
@@ -42,9 +43,8 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class PointerService : Service() {
 
@@ -65,6 +65,10 @@ class PointerService : Service() {
 
         // 服务运行期间（重新）触发 Root 进程高优先级保活
         const val ACTION_BOOST_PRIORITY = "com.gtm.vpointer.BOOST_PRIORITY"
+
+        // 热路径逐包日志开关：1000Hz 回报率下开启会导致每秒上万次 String.format 与 logd IPC，
+        // 引发严重 GC 卡顿和跟手延迟；平时必须保持 false，仅排查协议时临时打开。
+        private const val DEBUG_PACKET_LOG = false
 
         // 定期刷新进程优先级的间隔：Android 切换应用时可能重置 oom_score_adj/cpuset，
         // 复用同一个常驻 su 进程定时校准，既不会重复弹出 Root 授权提示，又能维持最高优先级。
@@ -142,14 +146,63 @@ class PointerService : Service() {
     // 网络协程也会读该标记，用 @Volatile 保证可见性。
     @Volatile
     private var externalDisplayConnected = false
-    // 按下状态方向上报节流：每个指针事件最高 250Hz，限制为 1Hz 避免冗余回发
+    // 按下状态方向上报节流：每个指针事件最高 1000Hz，限制为 1Hz 避免冗余回发
     private var lastDownOrientationSendMs = 0L
 
     // 所有网络协程跟随服务生命周期，避免服务停止后 GlobalScope 继续存活。
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    // ---- 1000Hz 高回报率帧合并 + Choreographer VSync 同步 ----
+    // 鼠标/硬件映射 1kHz 发包时（每 1ms 一包），如果每包都直接 post 到主线程调用
+    // updateViewLayout（跨进程 Binder IPC），主线程队列会迅速积压导致严重拖影滞后。
+    // 改为网络线程原子覆写最新坐标槽，每帧 VSync 仅触发一次回调并消费最新坐标：
+    // 队列长度恒为 0，延迟压低到单帧内。
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pointerStateLock = Any()
+    private var pendingX = 0
+    private var pendingY = 0
+    private var pendingShow = 0
+    private var pendingDown = 0
+    private val framePending = AtomicBoolean(false)
+
+    private val vsyncCallback = Choreographer.FrameCallback {
+        // 先复位标志再读取最新坐标，保证在渲染期间新到达的数据包会触发下一帧 VSync，绝不丢尾帧
+        framePending.set(false)
+        val x: Int
+        val y: Int
+        val show: Int
+        val down: Int
+        synchronized(pointerStateLock) {
+            x = pendingX
+            y = pendingY
+            show = pendingShow
+            down = pendingDown
+        }
+        handlePointer(x, y, show, down)
+    }
+
+    private val scheduleVsyncRunnable = Runnable {
+        Choreographer.getInstance().postFrameCallback(vsyncCallback)
+    }
+
+    /**
+     * 网络线程提交光标事件：覆写最新状态并合并到下一次 VSync。
+     * 即使上游以 1000Hz~8000Hz 发包，也不会在主线程堆积任何过期坐标。
+     */
+    private fun submitPointerEvent(x: Int, y: Int, show: Int, down: Int) {
+        synchronized(pointerStateLock) {
+            pendingX = x
+            pendingY = y
+            pendingShow = show
+            pendingDown = down
+        }
+        if (framePending.compareAndSet(false, true)) {
+            mainHandler.post(scheduleVsyncRunnable)
+        }
+    }
+
     // handlePointer 去重：坐标/按下状态未变化时跳过窗口更新（binder IPC），
-    // 控制端重复发包（可达 250Hz）时避免每包都调用 updateViewLayout。
+    // 控制端重复发包时避免无意义调用。
     // 渲染器重建时需在 removeExistingPointer() 中重置，否则会跳过首次 setPosition。
     private var lastX = Int.MIN_VALUE
     private var lastY = Int.MIN_VALUE
@@ -239,10 +292,12 @@ class PointerService : Service() {
             // 连接，快速重启会报 "Address already in use"，设置后允许立即复用端口。
             socket = DatagramSocket(null).apply {
                 reuseAddress = true
+                runCatching { trafficClass = 0x10 } // IPTOS_LOWDELAY
                 bind(InetSocketAddress(6533))
             }
             socket6534 = DatagramSocket(null).apply {
                 reuseAddress = true
+                runCatching { trafficClass = 0x10 } // IPTOS_LOWDELAY
                 bind(InetSocketAddress(6534))
             }
             serverSocket = ServerSocket().apply {
@@ -279,7 +334,7 @@ class PointerService : Service() {
     private fun buildRunningMessage(): String {
         val hostInfoSuffix = if (hostInfoServerSocket != null) "/6536" else ""
         val prioSuffix = if (rootPriorityActive) " · Root高优先级" else ""
-        return "服务运行中 (6533/6534/6535$hostInfoSuffix$prioSuffix)"
+        return "服务运行中 (6533/6534/6535$hostInfoSuffix$prioSuffix · VSync低延迟)"
     }
 
     private fun sendStatusBroadcast(status: String, message: String) {
@@ -306,7 +361,7 @@ class PointerService : Service() {
             return START_STICKY
         }
 
-        // 实心光标模式热更新：只改窗口 flags / 透明度 / 偏移，不重建窗口
+        // 实心光标模式热更新：只改窗口 flags / 透明度 / 渲染路径，不重建窗口
         if (intent?.action == ACTION_UPDATE_SOLID_CURSOR) {
             solidCursor = intent.getBooleanExtra(EXTRA_SOLID_CURSOR, solidCursor)
             android.util.Log.d("PointerService", "ACTION_UPDATE_SOLID_CURSOR solid=$solidCursor")
@@ -363,7 +418,7 @@ class PointerService : Service() {
      * 1. oom_score_adj = -1000（最高免杀等级，防止被 LMKD / 内存回收清理）
      * 2. cgroup.freeze = 0（防止切入后台或玩游戏时被系统冻结进程）
      * 3. 移入 top-app cpuset / cpuctl / stune 调度组（防止被限频绑定小核导致光标掉帧）
-     * 4. 所有线程（UI 渲染 + 250Hz UDP/TCP 接收协程）renice 到 -20 最高普通调度优先级
+     * 4. 所有线程（UI 渲染 + 1000Hz UDP/TCP 接收线程）renice 到 -20 最高普通调度优先级
      */
     private fun startRootPriorityKeeper(forceRestart: Boolean = false) {
         if (!forceRestart && rootPriorityJob?.isActive == true) return
@@ -429,7 +484,7 @@ class PointerService : Service() {
             // 2. 解除可能被系统挂起的 cgroup v2 冻结状态
             append("echo 0 > /sys/fs/cgroup/uid_$uid/pid_$pid/cgroup.freeze 2>/dev/null; ")
             append("echo 0 > /sys/fs/cgroup/uid_$uid/cgroup.freeze 2>/dev/null; ")
-            // 3. 移入 top-app CPU/调度组，避免后台被限小核导致 250Hz 光标卡顿
+            // 3. 移入 top-app CPU/调度组，避免后台被限小核导致 1000Hz 光标卡顿
             append("echo $pid > /dev/cpuset/top-app/cgroup.procs 2>/dev/null; ")
             append("echo $pid > /dev/cpuctl/top-app/cgroup.procs 2>/dev/null; ")
             append("echo $pid > /dev/stune/top-app/cgroup.procs 2>/dev/null; ")
@@ -525,7 +580,7 @@ class PointerService : Service() {
             override fun onDisplayRemoved(displayId: Int) {
                 // 如果目标显示器被移除，回退到主屏幕
                 if (displayId == targetDisplayId) {
-                    Handler(Looper.getMainLooper()).post {
+                    mainHandler.post {
                         removeExistingPointer()
                         targetDisplayId = Display.DEFAULT_DISPLAY
                         createFloatingPointer()
@@ -546,8 +601,6 @@ class PointerService : Service() {
 
             override fun onDisplayChanged(displayId: Int) {
                 // 旋转会改变 default display 的 rotation 属性并触发本回调。
-                // 原先用 OrientationEventListener（加速度计）检测旋转，服务常驻期间
-                // 持续占用加速计并以 5Hz 唤醒 CPU，即使设备静止、无客户端；
                 // DisplayManager 只在属性真正变化时回调，零传感器耗电。
                 if (displayId == Display.DEFAULT_DISPLAY) {
                     val rotation = getDeviceRotation()
@@ -564,40 +617,44 @@ class PointerService : Service() {
             }
         }
         val displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        displayManager.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
+        displayManager.registerDisplayListener(displayListener, mainHandler)
     }
 
     private fun startUdpReceiver() {
         val sock = socket ?: return
         serviceScope.launch {
+            runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_DISPLAY) }
             val buffer = ByteArray(1024)
+            val packet = DatagramPacket(buffer, buffer.size)
+            var lastRemoteAddr: InetAddress? = null
+            var lastRemotePort = -1
             while (true) {
                 try {
-                    val packet = DatagramPacket(buffer, buffer.size)
+                    packet.length = buffer.size
                     sock.receive(packet)
-                    val localAddr = findLocalAddressFor(packet.address)
-                    clients.add(ClientInfo(packet.address, packet.port, localAddr))
+                    // 仅在远端地址/端口首次出现或变化时反查网卡，避免 1000Hz 下每秒枚举上千次网卡
+                    if (packet.address != lastRemoteAddr || packet.port != lastRemotePort) {
+                        lastRemoteAddr = packet.address
+                        lastRemotePort = packet.port
+                        val localAddr = findLocalAddressFor(packet.address)
+                        clients.add(ClientInfo(packet.address, packet.port, localAddr))
+                    }
                     val rawLen = packet.length
                     val data = String(packet.data, 0, rawLen)
-                    android.util.Log.d("PointerService", "UDP:6533 recv from ${packet.address.hostAddress}:${packet.port} localAddr=${localAddr?.hostAddress} rawLen=$rawLen data=\"$data\"")
-                    val values = data.trim().split(",").map { it.trim() }
+                    if (DEBUG_PACKET_LOG) {
+                        android.util.Log.d("PointerService", "UDP:6533 recv from ${packet.address.hostAddress}:${packet.port} rawLen=$rawLen data=\"$data\"")
+                    }
+                    val values = data.trim().split(",")
                     if (values.size == 5) {
-                        val abs_x = values[0].toInt()
-                        val abs_y = values[1].toInt()
-                        val show_int = values[2].toInt()
-                        val downing_int = values[3].toInt()
-                        android.util.Log.d("PointerService", "UDP:6533 parsed x=$abs_x y=$abs_y show=$show_int down=$downing_int")
-
-                        Handler(Looper.getMainLooper()).post {
-                            handlePointer(abs_x, abs_y, show_int, downing_int)
-                        }
-                        clients.add(ClientInfo(packet.address, packet.port, localAddr))
-                    } else {
+                        val absX = values[0].trim().toInt()
+                        val absY = values[1].trim().toInt()
+                        val showInt = values[2].trim().toInt()
+                        val downingInt = values[3].trim().toInt()
+                        submitPointerEvent(absX, absY, showInt, downingInt)
+                    } else if (DEBUG_PACKET_LOG) {
                         android.util.Log.w("PointerService", "UDP:6533 bad format: expected 5 fields, got ${values.size}")
                     }
                 } catch (e: Exception) {
-                    // socket 被 onDestroy 关闭后 receive 会立即抛异常，
-                    // 若继续 while(true) 会空转占满 CPU，必须 break。
                     if (sock.isClosed) break
                     android.util.Log.e("PointerService", "UDP:6533 error", e)
                 }
@@ -611,30 +668,42 @@ class PointerService : Service() {
     private fun startBinaryUdpReceiver() {
         val sock = socket6534 ?: return
         serviceScope.launch {
-            // 使用大于协议长度的缓冲区，才能区分 9 字节合法包和超长数据报。
+            runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_DISPLAY) }
+            // 复用同一个 DatagramPacket 与 buffer，1000Hz 下零对象分配
             val buffer = ByteArray(1024)
+            val packet = DatagramPacket(buffer, buffer.size)
+            var lastRemoteAddr: InetAddress? = null
+            var lastRemotePort = -1
             while (true) {
                 try {
-                    val packet = DatagramPacket(buffer, buffer.size)
+                    packet.length = buffer.size
                     sock.receive(packet)
-                    val localAddr = findLocalAddressFor(packet.address)
+                    // 缓存远端客户端，避免 1000Hz 下每包都调用 NetworkInterface.getNetworkInterfaces()
+                    if (packet.address != lastRemoteAddr || packet.port != lastRemotePort) {
+                        lastRemoteAddr = packet.address
+                        lastRemotePort = packet.port
+                        val localAddr = findLocalAddressFor(packet.address)
+                        clients.add(ClientInfo(packet.address, packet.port, localAddr))
+                    }
                     val rawLen = packet.length
-                    val hexDump = packet.data.take(rawLen).joinToString(" ") { "%02X".format(it) }
-                    android.util.Log.d("PointerService", "UDP:6534 recv from ${packet.address.hostAddress}:${packet.port} localAddr=${localAddr?.hostAddress} len=$rawLen hex=[$hexDump]")
                     if (rawLen == 9) {
-                        val bb = ByteBuffer.wrap(packet.data).order(ByteOrder.LITTLE_ENDIAN)
-                        val x = bb.getInt()
-                        val y = bb.getInt()
-                        val state = bb.get().toInt() and 0xFF
+                        val d = packet.data
+                        val x = (d[0].toInt() and 0xFF) or
+                                ((d[1].toInt() and 0xFF) shl 8) or
+                                ((d[2].toInt() and 0xFF) shl 16) or
+                                (d[3].toInt() shl 24)
+                        val y = (d[4].toInt() and 0xFF) or
+                                ((d[5].toInt() and 0xFF) shl 8) or
+                                ((d[6].toInt() and 0xFF) shl 16) or
+                                (d[7].toInt() shl 24)
+                        val state = d[8].toInt() and 0xFF
                         val show = state and 0x01
                         val down = (state shr 1) and 0x01
-                        android.util.Log.d("PointerService", "UDP:6534 parsed x=$x y=$y state=0x%02X show=$show down=$down".format(state))
-
-                        Handler(Looper.getMainLooper()).post {
-                            handlePointer(x, y, show, down)
+                        if (DEBUG_PACKET_LOG) {
+                            android.util.Log.d("PointerService", "UDP:6534 x=$x y=$y state=$state show=$show down=$down")
                         }
-                        clients.add(ClientInfo(packet.address, packet.port, localAddr))
-                    } else {
+                        submitPointerEvent(x, y, show, down)
+                    } else if (DEBUG_PACKET_LOG) {
                         android.util.Log.w("PointerService", "UDP:6534 bad length: expected 9, got $rawLen")
                     }
                 } catch (e: Exception) {
@@ -656,6 +725,8 @@ class PointerService : Service() {
             while (true) {
                 try {
                     val clientSocket = srv.accept()
+                    clientSocket.tcpNoDelay = true
+                    runCatching { clientSocket.trafficClass = 0x10 } // IPTOS_LOWDELAY
                     val remoteAddr = clientSocket.remoteSocketAddress
                     tcpClients.add(clientSocket.getOutputStream())
                     android.util.Log.d("PointerService", "TCP:6535 client connected from $remoteAddr, total=${tcpClients.size}")
@@ -687,64 +758,81 @@ class PointerService : Service() {
      * 11 字节光标包解析（6535 与 6536 共用）：
      *   55 AA | x int32 LE | y int32 LE | state u8
      *
-     * 6536 上板子发的是同一套光标包，只是反方向（App → 板）换成完整状态帧。
-     * 这样板子无论落在哪个端口，光标链路都不需要两套实现。
+     * 优化：
+     * 1. 用 4KB 缓冲批量 read() 取代逐字节 read()，一次系统调用读空内核缓冲区。
+     * 2. 同一次 read() 中若粘连多个 1000Hz 数据包，仅将最后一个最新坐标提交到 VSync 槽。
+     * 3. 手动小端位运算解码，零 ByteBuffer / String 分配，消除热路径 GC 与 logd 开销。
      */
     private suspend fun handleCursorStream(clientSocket: Socket, label: String) {
+        runCatching { AndroidProcess.setThreadPriority(AndroidProcess.THREAD_PRIORITY_URGENT_DISPLAY) }
         val remote = clientSocket.remoteSocketAddress
         try {
             val input = clientSocket.getInputStream()
+            val readBuf = ByteArray(4096)
             val body = ByteArray(9)
-            var packetCount = 0
-            var syncMissCount = 0
+            var packetCount = 0L
+            var syncMissCount = 0L
             var state = TCP_STATE_SYNC
             var bodyOffset = 0
 
             while (true) {
-                val b = input.read()
-                if (b == -1) {
+                val n = input.read(readBuf)
+                if (n == -1) {
                     android.util.Log.d("PointerService", "$label $remote EOF")
                     break
                 }
 
-                when (state) {
-                    TCP_STATE_SYNC -> {
-                        if (b == 0x55) state = TCP_STATE_HEADER
-                        // 不是 0x55 就继续等，不做任何操作
-                    }
-                    TCP_STATE_HEADER -> {
-                        if (b == 0xAA) {
-                            state = TCP_STATE_BODY
-                            bodyOffset = 0
-                        } else if (b == 0x55) {
-                            // 0x55 可能是下一个包的开头，保持 HEADER 状态
-                        } else {
-                            syncMissCount++
-                            android.util.Log.d("PointerService", "$label $remote sync miss #$syncMissCount, got 0x%02X after 0x55".format(b))
-                            state = TCP_STATE_SYNC
+                var hasPacket = false
+                var latestX = 0
+                var latestY = 0
+                var latestShow = 0
+                var latestDown = 0
+
+                for (i in 0 until n) {
+                    val b = readBuf[i].toInt() and 0xFF
+                    when (state) {
+                        TCP_STATE_SYNC -> {
+                            if (b == 0x55) state = TCP_STATE_HEADER
                         }
-                    }
-                    TCP_STATE_BODY -> {
-                        body[bodyOffset++] = b.toByte()
-                        if (bodyOffset >= 9) {
-                            // 完整包收到
-                            state = TCP_STATE_SYNC
-                            packetCount++
+                        TCP_STATE_HEADER -> {
+                            if (b == 0xAA) {
+                                state = TCP_STATE_BODY
+                                bodyOffset = 0
+                            } else if (b == 0x55) {
+                                // 0x55 可能是下一个包的开头，保持 HEADER 状态
+                            } else {
+                                syncMissCount++
+                                state = TCP_STATE_SYNC
+                            }
+                        }
+                        TCP_STATE_BODY -> {
+                            body[bodyOffset++] = b.toByte()
+                            if (bodyOffset >= 9) {
+                                state = TCP_STATE_SYNC
+                                packetCount++
 
-                            val bb = ByteBuffer.wrap(body).order(ByteOrder.LITTLE_ENDIAN)
-                            val x = bb.getInt()
-                            val y = bb.getInt()
-                            val st = bb.get().toInt() and 0xFF
-                            val show = st and 0x01
-                            val down = (st shr 1) and 0x01
-                            val hexDump = body.joinToString(" ") { "%02X".format(it) }
-                            android.util.Log.d("PointerService", "$label $remote #$packetCount hex=[$hexDump] x=$x y=$y state=0x%02X show=$show down=$down".format(st))
-
-                            Handler(Looper.getMainLooper()).post {
-                                handlePointer(x, y, show, down)
+                                latestX = (body[0].toInt() and 0xFF) or
+                                        ((body[1].toInt() and 0xFF) shl 8) or
+                                        ((body[2].toInt() and 0xFF) shl 16) or
+                                        (body[3].toInt() shl 24)
+                                latestY = (body[4].toInt() and 0xFF) or
+                                        ((body[5].toInt() and 0xFF) shl 8) or
+                                        ((body[6].toInt() and 0xFF) shl 16) or
+                                        (body[7].toInt() shl 24)
+                                val st = body[8].toInt() and 0xFF
+                                latestShow = st and 0x01
+                                latestDown = (st shr 1) and 0x01
+                                hasPacket = true
                             }
                         }
                     }
+                }
+
+                if (hasPacket) {
+                    if (DEBUG_PACKET_LOG) {
+                        android.util.Log.d("PointerService", "$label $remote #$packetCount x=$latestX y=$latestY show=$latestShow down=$latestDown")
+                    }
+                    submitPointerEvent(latestX, latestY, latestShow, latestDown)
                 }
             }
             android.util.Log.d("PointerService", "$label $remote stream ended, packets=$packetCount syncMisses=$syncMissCount")
@@ -808,6 +896,7 @@ class PointerService : Service() {
                     continue
                 }
                 client.tcpNoDelay = true
+                runCatching { client.trafficClass = 0x10 } // IPTOS_LOWDELAY
                 val c = HostInfoClient(client, client.getOutputStream())
                 hostInfoClients.add(c)
                 android.util.Log.d("PointerService", "Host info client connected: $remote")
@@ -922,14 +1011,14 @@ class PointerService : Service() {
     }
 
     private fun handlePointer(abs_x: Int, abs_y: Int, show_int: Int, downing_int: Int) {
-        android.util.Log.d("PointerService", "handlePointer x=$abs_x y=$abs_y show=$show_int down=$downing_int renderer=${renderer?.javaClass?.simpleName}")
+        if (DEBUG_PACKET_LOG) {
+            android.util.Log.d("PointerService", "handlePointer x=$abs_x y=$abs_y show=$show_int down=$downing_int renderer=${renderer?.javaClass?.simpleName}")
+        }
         if (show_int == 1) {
             if (!isShow) {
                 showPointer()
             }
-            // 去重：坐标/按下状态未变化时跳过窗口更新。setPosition 每次都是
-            // updateViewLayout / window.attributes 的 binder IPC，控制端重复发包
-            // （可达 250Hz）时能显著降低系统调用与主线程负载。
+            // 去重：坐标/按下状态未变化时跳过窗口更新
             if (abs_x != lastX || abs_y != lastY) {
                 lastX = abs_x
                 lastY = abs_y
@@ -940,9 +1029,7 @@ class PointerService : Service() {
                 renderer?.setScale(if (downing_int == 1) 0.95f else 1.0f)
             }
             if (downing_int == 1) {
-                // 按下时持续上报屏幕方向，但节流到 1Hz：指针事件最高 250Hz，
-                // 否则每秒会新建数百个协程向 Pico 回发冗余字节。
-                // 方向真正变化时还有 DisplayListener 兜底，不会漏发。
+                // 按下时持续上报屏幕方向，节流到 1Hz
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastDownOrientationSendMs >= 1000) {
                     lastDownOrientationSendMs = now
@@ -1005,7 +1092,9 @@ class PointerService : Service() {
             Surface.ROTATION_270 -> 0x03
             else -> 0x00
         }
-        android.util.Log.d("PointerService", "sendDeviceOrientation rotation=$effective byte=0x%02X udpClients=${clients.size} tcpClients=${tcpClients.size}".format(orientationByte.toInt() and 0xFF))
+        if (DEBUG_PACKET_LOG) {
+            android.util.Log.d("PointerService", "sendDeviceOrientation rotation=$effective byte=0x%02X udpClients=${clients.size} tcpClients=${tcpClients.size}".format(orientationByte.toInt() and 0xFF))
+        }
         serviceScope.launch {
             val data = byteArrayOf(orientationByte)
             val deadClients = mutableListOf<ClientInfo>()
@@ -1021,7 +1110,6 @@ class PointerService : Service() {
                         }
                     } ?: socket ?: return@forEach  // 找不到本地地址时 fallback 到默认 socket
                     sendSocket.send(packet)
-                    android.util.Log.d("PointerService", "UDP sent orientation=0x%02X to ${client.remoteAddr.hostAddress}:${client.remotePort} via ${client.localAddr?.hostAddress ?: "default"}".format(orientationByte.toInt() and 0xFF))
                 } catch (e: Exception) {
                     android.util.Log.w("PointerService", "UDP send failed to ${client.remoteAddr.hostAddress}:${client.remotePort}: ${e.message}, removing client")
                     deadClients.add(client)
@@ -1047,6 +1135,9 @@ class PointerService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(scheduleVsyncRunnable)
+        runCatching { Choreographer.getInstance().removeFrameCallback(vsyncCallback) }
+        framePending.set(false)
         stopRootPriorityKeeper()
         stopForeground(STOP_FOREGROUND_REMOVE)
         removeExistingPointer()
@@ -1090,7 +1181,7 @@ class PointerService : Service() {
     }
 
     /**
-     * 光标透明度：默认半透明（穿透模式下系统对遮挡触摸的窗口透明度有要求）；
+     * 光标透明度：默认半透明（穿透模式下系统对遮挡触摸的窗口透明度有要求，<=0.8）；
      * 实心模式完全不透明。
      */
     private fun cursorAlpha(solid: Boolean): Float = if (solid) 1f else 0.75f
@@ -1129,14 +1220,48 @@ class PointerService : Service() {
         return targetDpi.toFloat() / internalDpi.toFloat()
     }
 
-    /** 内置屏：WindowManager 覆盖层 */
+    /**
+     * 内置屏：WindowManager 覆盖层（双模自适应）
+     * - 非实心（半透明穿透）模式：全屏 MATCH_PARENT + FLAG_NOT_TOUCHABLE + params.alpha=0.75f，
+     *   移动光标仅修改 imageView.translationX/Y（纯 GPU RenderThread 渲染，0 Binder IPC，极致跟手）。
+     * - 实心模式：小窗 WRAP_CONTENT + 4px 偏移（绕过 Android 12+ 0.8 透明度拦截），
+     *   配合 Choreographer VSync 合并，每帧最多 1 次 updateViewLayout。
+     */
     private inner class OverlayRenderer(context: Context) : PointerRenderer {
         private val windowManager =
             context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         private val imageView = createPointerImageView()
+        private val container = FrameLayout(context).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            clipChildren = false
+            clipToPadding = false
+            addView(
+                imageView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                )
+            )
+        }
         private var solid = this@PointerService.solidCursor
         private var attached = false
         private var visible = false
+        private var currentX = 0
+        private var currentY = 0
+        private val windowLoc = IntArray(2)
+        private var windowOffsetX = 0
+        private var windowOffsetY = 0
+
+        init {
+            container.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                if (!solid && attached) {
+                    container.getLocationOnScreen(windowLoc)
+                    windowOffsetX = windowLoc[0]
+                    windowOffsetY = windowLoc[1]
+                }
+            }
+        }
 
         /** 实心模式移除 FLAG_NOT_TOUCHABLE，让窗口拦截光标区域的触摸 */
         private fun buildFlags(): Int {
@@ -1148,8 +1273,8 @@ class PointerService : Service() {
         }
 
         private val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            if (solid) WindowManager.LayoutParams.WRAP_CONTENT else WindowManager.LayoutParams.MATCH_PARENT,
+            if (solid) WindowManager.LayoutParams.WRAP_CONTENT else WindowManager.LayoutParams.MATCH_PARENT,
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
             else
@@ -1160,19 +1285,28 @@ class PointerService : Service() {
             gravity = Gravity.TOP or Gravity.START
             x = 0
             y = 0
+            // 窗口级透明度：非实心模式下设为 0.75f (<=0.8)，满足 Android 12+ 触摸穿透要求
+            alpha = cursorAlpha(solid)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                fitInsetsTypes = 0
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
 
         override fun show() {
             if (!attached) {
                 try {
-                    windowManager.addView(imageView, params)
+                    windowManager.addView(container, params)
                     attached = true
                 } catch (e: Exception) {
                     android.util.Log.e("PointerService", "Overlay addView failed", e)
                 }
             }
             visible = true
-            fade(imageView, cursorAlpha(solid))
+            // 透明度已由 params.alpha 控制，imageView 只需在 0f ↔ 1f 间淡入淡出
+            fade(imageView, 1f)
         }
 
         override fun hide() {
@@ -1181,14 +1315,22 @@ class PointerService : Service() {
         }
 
         override fun setPosition(x: Int, y: Int) {
+            currentX = x
+            currentY = y
             if (!attached) return
-            // 与外接屏一致：固定偏移 4px，触摸点落在窗口之外
-            params.x = x + CURSOR_OFFSET_PX
-            params.y = y + CURSOR_OFFSET_PX
-            try {
-                windowManager.updateViewLayout(imageView, params)
-            } catch (e: Exception) {
-                e.printStackTrace()
+            if (!solid) {
+                // 全屏穿透模式：纯本地 GPU translation，0 Binder IPC，极致低延迟
+                imageView.translationX = (x + CURSOR_OFFSET_PX - windowOffsetX).toFloat()
+                imageView.translationY = (y + CURSOR_OFFSET_PX - windowOffsetY).toFloat()
+            } else {
+                // 实心小窗模式：固定偏移 4px，触摸点落在窗口之外
+                params.x = x + CURSOR_OFFSET_PX
+                params.y = y + CURSOR_OFFSET_PX
+                try {
+                    windowManager.updateViewLayout(container, params)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
             }
         }
 
@@ -1204,21 +1346,36 @@ class PointerService : Service() {
         override fun setSolidCursor(enabled: Boolean) {
             if (solid == enabled) return
             solid = enabled
+            params.flags = buildFlags()
+            params.alpha = cursorAlpha(solid)
+            if (solid) {
+                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                params.x = currentX + CURSOR_OFFSET_PX
+                params.y = currentY + CURSOR_OFFSET_PX
+                imageView.translationX = 0f
+                imageView.translationY = 0f
+            } else {
+                params.width = WindowManager.LayoutParams.MATCH_PARENT
+                params.height = WindowManager.LayoutParams.MATCH_PARENT
+                params.x = 0
+                params.y = 0
+                imageView.translationX = (currentX + CURSOR_OFFSET_PX - windowOffsetX).toFloat()
+                imageView.translationY = (currentY + CURSOR_OFFSET_PX - windowOffsetY).toFloat()
+            }
             if (attached) {
-                params.flags = buildFlags()
                 try {
-                    windowManager.updateViewLayout(imageView, params)
+                    windowManager.updateViewLayout(container, params)
                 } catch (e: Exception) {
-                    android.util.Log.e("PointerService", "Overlay update flags failed", e)
+                    android.util.Log.e("PointerService", "Overlay update mode failed", e)
                 }
             }
-            if (visible) fade(imageView, cursorAlpha(solid))
         }
 
         override fun destroy() {
             if (attached) {
                 try {
-                    windowManager.removeView(imageView)
+                    windowManager.removeView(container)
                 } catch (e: Exception) {
                     // ignore
                 }
